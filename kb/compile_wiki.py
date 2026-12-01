@@ -82,13 +82,46 @@ NOTES_FILE = config.OUT / "page_notes.json"
 
 
 # ------------------------------------------------------------------- 1. enrich
+def _parse_json(raw: str) -> dict:
+    """Tolerate code fences or stray prose around the JSON object."""
+    raw = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.M).strip()
+    start, end = raw.find("{"), raw.rfind("}")
+    if start == -1 or end <= start:
+        raise ValueError("no JSON object in reply")
+    obj = json.loads(raw[start:end + 1])
+    if not isinstance(obj, dict):
+        raise ValueError(f"expected a JSON object, got {type(obj).__name__}")
+    return obj
+
 def page_notes(page: dict) -> dict:
     """Summary, topics (filtered to TOPICS, default ['examples'] for example pages else
     ['getting-started']) and facts (list of str) for one page. Use the fast tier.
     Send the page as 'Title / slug / section / markdown (first ~6000 chars)' plus the topic list."""
     # Part 4 — TODO: prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics
-    raise NotImplementedError("TODO(Part 4): prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics")
+    topic_list = "\n".join(f"- {t}: {d}" for t, d in TOPICS.items())
+    prompt = (f"Title: {page['title']}\nslug: {page['slug']}\nsection: {page.get('section', '')}\n\n"
+              f"Topic ids:\n{topic_list}\n\n"
+              f"Page markdown:\n{page['markdown'][:6000]}")
+    default_topic = "examples" if page.get("section") == "examples" or "example" in page["slug"] else "getting-started"
 
+    notes: dict = {}
+    for _ in range(2):  # one retry on malformed output
+        try:
+            notes = _parse_json(llm.chat(prompt, system=NOTES_SYSTEM, tier="fast"))
+            break
+        except ValueError:  # json.JSONDecodeError is a ValueError subclass
+            continue
+
+    raw_topics = notes.get("topics")
+    raw_facts = notes.get("facts")
+    topics = [t for t in (raw_topics if isinstance(raw_topics, list) else [])
+              if isinstance(t, str) and t in TOPICS][:3]
+    facts = [f.strip() for f in (raw_facts if isinstance(raw_facts, list) else [])
+             if isinstance(f, str) and f.strip()][:10]
+    summary = notes.get("summary") if isinstance(notes.get("summary"), str) else ""
+    return {"summary": summary.strip() or page["title"],
+            "topics": topics or [default_topic],
+            "facts": facts}
 
 def enrich(pages: list[dict]) -> dict[str, dict]:
     cached = json.loads(NOTES_FILE.read_text()) if NOTES_FILE.exists() else {}
@@ -116,10 +149,34 @@ def find_near_duplicates(pages: list[dict], threshold: float = 0.5) -> dict[str,
     to keep it fast. Never map a canonical page to something else.
     """
     # Part 4 — TODO: pairwise Jaccard on shingles across sections
-    raise NotImplementedError("TODO(Part 4): pairwise Jaccard on shingles across sections")
+    ordered = sorted(pages, key=lambda p: p["slug"])
+    sh = [shingles(p["markdown"]) for p in ordered]
+    dup: dict[str, str] = {}
+    for j in range(len(ordered)):
+        if not sh[j]:
+            continue
+        for i in range(j):
+            if ordered[i]["slug"] in dup:          # canonicals are never themselves duplicates
+                continue
+            if ordered[i].get("section") == ordered[j].get("section") or not sh[i]:
+                continue
+            small, big = sorted((len(sh[i]), len(sh[j])))
+            if small / big < threshold:            # Jaccard can't reach threshold; skip the set math
+                continue
+            if len(sh[i] & sh[j]) / len(sh[i] | sh[j]) >= threshold:
+                dup[ordered[j]["slug"]] = ordered[i]["slug"]
+                break
+    return dup
 
 
 # ------------------------------------------------------------------ 3. compile
+def _by_source(facts: list[tuple[str, str]]) -> str:
+    grouped: dict[str, list[str]] = defaultdict(list)
+    for slug, fact in facts:
+        grouped[slug].append(fact)
+    return "\n".join(f"[{slug}]\n" + "\n".join(f"  - {f}" for f in fs) for slug, fs in grouped.items()) or "(none)"
+
+
 def compile_topic(topic: str, member_facts: list[tuple[str, str]], related_facts: list[tuple[str, str]],
                   duplicates: list[tuple[str, str]]) -> str:
     """Return the markdown article for one topic (strong tier, COMPILE_SYSTEM).
@@ -128,8 +185,15 @@ def compile_topic(topic: str, member_facts: list[tuple[str, str]], related_facts
     topic; they are what lets the compiler notice cross-page conflicts. duplicates: [(dup, canonical)].
     """
     # Part 4 — TODO: format the facts by source, call the strong model
-    raise NotImplementedError("TODO(Part 4): format the facts by source, call the strong model")
-
+    dup_note = ("\n".join(f"- {d} is a near-duplicate of {c}; its facts are omitted, cite {c}."
+                          for d, c in duplicates) or "(none)")
+    prompt = (f"Topic id: {topic}\nTopic scope: {TOPICS[topic]}\n\n"
+              f"FACTS from pages tagged with this topic:\n{_by_source(member_facts)}\n\n"
+              f"RELATED FACTS from other pages (use them to spot conflicts or add context; "
+              f"do not pad the article with them):\n{_by_source(related_facts)}\n\n"
+              f"Near-duplicate pages:\n{dup_note}\n\n"
+              f"List the topic ids in 'Related topics' from: {', '.join(TOPICS)}.")
+    return llm.chat(prompt, system=COMPILE_SYSTEM, tier="strong").strip()
 
 def build(limit: int | None = None) -> dict:
     pages = load_pages()[:limit] if limit else load_pages()
