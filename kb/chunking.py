@@ -45,9 +45,75 @@ def heading_chunks(page: dict, max_chars: int = 2000) -> list[dict]:
         most ~max_chars, each piece keeping the same breadcrumb.
       * Chunk text = breadcrumb + "\\n\\n" + body. Use _chunk() to build the dict.
     """
+    title = page["title"]
+    path: list[str] = []      # đường dẫn heading hiện tại (H2, H3, ...), không gồm H1
+    buf: list[str] = []       # các dòng của section đang đọc
+    out: list[dict] = []
+    in_fence = False
+
+    def flush() -> None:
+        body = "\n".join(buf).strip()
+        buf.clear()
+        if not body:          # bỏ section rỗng
+            return
+        crumb = " > ".join([title] + path)
+        for piece in _split_body(body, max_chars):
+            out.append(_chunk(page, len(out), crumb, f"{crumb}\n\n{piece}"))
+
+    for line in page["markdown"].splitlines():
+        if _FENCE.match(line.lstrip()):
+            in_fence = not in_fence
+            buf.append(line)
+            continue
+
+        m = None if in_fence else _HEADING.match(line)
+        if m:
+            flush()                                   # đóng section trước
+            level = len(m.group(1))
+            text = m.group(2).strip().rstrip("#").strip()
+            if level == 1:                            # H1 = tiêu đề trang, không lặp lại
+                path.clear()
+            else:                                     # H2 -> path[0], H3 -> path[1], ...
+                path[:] = path[: level - 2] + [text]
+            continue
+
+        buf.append(line)
+
+    flush()                                           # section cuối cùng
+    return out
     # Part 2 — TODO: walk the lines, track the heading path, flush a chunk per section
     raise NotImplementedError("TODO(Part 2): walk the lines, track the heading path, flush a chunk per section")
 
+def _split_body(body: str, max_chars: int) -> list[str]:
+    """Chia body theo dòng trống (ngoài code fence) thành các mảnh <= ~max_chars."""
+    if len(body) <= max_chars:
+        return [body]
+
+    # 1) Tách thành các block bằng dòng trống, KHÔNG tách bên trong code fence
+    blocks, cur, in_fence = [], [], False
+    for line in body.split("\n"):
+        if _FENCE.match(line.lstrip()):
+            in_fence = not in_fence
+        if not line.strip() and not in_fence:
+            if cur:
+                blocks.append("\n".join(cur))
+                cur = []
+        else:
+            cur.append(line)
+    if cur:
+        blocks.append("\n".join(cur))
+
+    # 2) Gom các block lại cho đến khi gần đạt max_chars
+    pieces, acc = [], ""
+    for b in blocks:
+        if acc and len(acc) + 2 + len(b) > max_chars:
+            pieces.append(acc)
+            acc = b
+        else:
+            acc = f"{acc}\n\n{b}" if acc else b
+    if acc:
+        pieces.append(acc)
+    return pieces
 
 def _chunk(page: dict, i: int, breadcrumb: str, text: str) -> dict:
     return {"id": f"{page['slug']}#{i}", "slug": page["slug"], "title": page["title"],
