@@ -10,7 +10,7 @@ comes from out/index_costs.json. Results are appended to out/bench_results.jsonl
 interrupted run resumes where it stopped.
 """
 from __future__ import annotations
-
+import re
 import argparse
 import json
 import time
@@ -36,7 +36,7 @@ def _systems() -> dict:
 
 
 def load_questions() -> list[dict]:
-    return json.loads((config.DATA / "questions.json").read_text())
+    return json.loads((config.DATA / "questions.json").read_text(encoding="utf-8"))
 
 
 # --------------------------------------------------------------------------- metrics
@@ -44,7 +44,44 @@ def page_recall(pages: list[str], gold: list[str]) -> float | None:
     """Fraction of gold pages that appear in `pages`. None when there are no gold pages
     (unanswerable questions), so they do not distort the average."""
     # Part 7 — TODO: recall over gold pages, None for empty gold
-    raise NotImplementedError("TODO(Part 7): recall over gold pages, None for empty gold")
+    gold_set = set(gold or [])
+    if not gold_set:
+        return None
+    return len(gold_set & set(pages or [])) / len(gold_set)
+
+def _reference(q: dict) -> str:
+    expected = q.get("expected")
+    if isinstance(expected, list):
+        items = [item.strip() for item in expected if isinstance(item, str) and item.strip()]
+        if items:
+            return "\n".join(f"- {item}" for item in items)
+    for key in ("expected", "reference", "gold_answer", "answer"):
+        if isinstance(q.get(key), str) and q[key].strip():
+            return q[key].strip()
+    return ""
+
+
+def _is_unanswerable(q: dict) -> bool:
+    return not q.get("gold_pages") or q.get("type") == "unanswerable"
+
+
+def _parse_judge(raw: str) -> dict:
+    raw = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.M).strip()
+    start, end = raw.find("{"), raw.rfind("}")
+    if start == -1 or end <= start:
+        raise ValueError("no JSON object in reply")
+    obj = json.loads(raw[start:end + 1])
+    if not isinstance(obj, dict):
+        raise ValueError("expected a JSON object")
+    return obj
+
+
+def _clamp(x) -> float:
+    try:
+        x = float(x)
+    except (TypeError, ValueError):
+        return 0.0
+    return min((0.0, 0.5, 1.0), key=lambda a: abs(a - x))   # nearest allowed value; ties go to the lower one
 
 
 JUDGE_SYSTEM = """You grade answers about a software SDK against a reference answer.
@@ -65,7 +102,23 @@ def judge(q: dict, answer: str) -> dict:
     Shortcut without an LLM call: for an unanswerable question, an answer containing ABSTAIN
     scores 1. Clamp anything unexpected to the nearest allowed value."""
     # Part 7 — TODO: abstention shortcut, prompt, parse, clamp
-    raise NotImplementedError("TODO(Part 7): abstention shortcut, prompt, parse, clamp")
+    if _is_unanswerable(q) and ABSTAIN in (answer or "").lower():
+        return {"score": 1.0, "reason": "abstained on an unanswerable question"}
+    if not (answer or "").strip():
+        return {"score": 0.0, "reason": "empty answer"}
+
+    prompt = (f"Question: {q['question']}\n\n"
+              f"Reference answer: {_reference(q) or '(the documentation does not cover this question)'}\n\n"
+              f"Answer to grade:\n{answer}")
+    for _ in range(2):                                      # one retry on malformed output
+        try:
+            obj = _parse_judge(llm.chat(prompt, system=JUDGE_SYSTEM, tier="strong"))
+            reason = obj.get("reason")
+            return {"score": _clamp(obj.get("score")),
+                    "reason": reason.strip() if isinstance(reason, str) else ""}
+        except ValueError:                                  # JSONDecodeError is a ValueError
+            continue
+    return {"score": 0.0, "reason": "judge returned unparseable output"}
 
 
 # --------------------------------------------------------------------------- run
